@@ -1,0 +1,553 @@
+use crate::*;
+use super::support::*;
+use soroban_sdk::{testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke}, token, vec, Address, Env, IntoVal, Map, String, Symbol, TryFromVal, Val};
+#[test]
+#[should_panic(expected = "107")]
+fn test_single_payout_rejects_draft_program() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, ProgramEscrowContract);
+    let client = ProgramEscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_id = sac.address();
+    let program_id = String::from_str(&env, "draft-single");
+
+    client.init_program(&program_id, &admin, &token_id, &admin, &None, &None);
+    let recipient = Address::generate(&env);
+    client.single_payout(&recipient, &1, &None);
+}
+
+#[test]
+#[should_panic(expected = "107")]
+fn test_batch_payout_rejects_draft_program() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, ProgramEscrowContract);
+    let client = ProgramEscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_id = sac.address();
+    let program_id = String::from_str(&env, "draft-batch");
+
+    client.init_program(&program_id, &admin, &token_id, &admin, &None, &None);
+    let recipient = Address::generate(&env);
+    let recipients = vec![&env, recipient];
+    let amounts = vec![&env, 1_i128];
+    client.batch_payout(&recipients, &amounts, &None);
+}
+
+#[test]
+fn test_legacy_active_program_payouts_still_work() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 10_000);
+
+    let single_recipient = Address::generate(&env);
+    client.single_payout(&single_recipient, &1_000, &None);
+
+    let batch_recipient = Address::generate(&env);
+    let recipients = vec![&env, batch_recipient.clone()];
+    let amounts = vec![&env, 2_000_i128];
+    let data = client.batch_payout(&recipients, &amounts, &None);
+
+    assert_eq!(token_client.balance(&single_recipient), 1_000);
+    assert_eq!(token_client.balance(&batch_recipient), 2_000);
+    assert_eq!(data.remaining_balance, 7_000);
+    assert_eq!(data.status, ProgramStatus::Active);
+}
+
+#[test]
+fn test_program_published_event_contains_required_fields() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(12345);
+
+    let contract_id = env.register_contract(None, ProgramEscrowContract);
+    let client = ProgramEscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_id = sac.address();
+    let program_id = String::from_str(&env, "publish-event");
+
+    client.init_program(&program_id, &admin, &token_id, &admin, &None, &None);
+    let before = env.events().all().len();
+    client.publish_program(&program_id, &admin);
+
+    let events = env.events().all();
+    let (_, topics, data) = events.get(before).expect("publish event should be emitted");
+    assert_eq!(topics, (PROGRAM_PUBLISHED,).into_val(&env));
+
+    let event = ProgramPublishedEvent::try_from_val(&env, &data).expect("event payload should decode");
+    assert_eq!(event.program_id, program_id);
+    assert_eq!(event.publisher, admin);
+    assert_eq!(event.timestamp, 12345);
+}
+
+#[test]
+fn test_fee_ceiling_division_avoids_dust_for_odd_amount() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 2_000);
+    let fee_recipient = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    client.update_fee_config(&None, &Some(100), &None, &None, &Some(fee_recipient.clone()), &Some(true));
+    client.single_payout(&recipient, &1001, &None);
+
+    assert_eq!(token_client.balance(&fee_recipient), 11);
+    assert_eq!(token_client.balance(&recipient), 990);
+    assert_eq!(token_client.balance(&fee_recipient) + token_client.balance(&recipient), 1001);
+}
+
+#[test]
+fn test_fee_ceiling_division_boundary_max_rate() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 10_000);
+    let fee_recipient = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    client.update_fee_config(&None, &Some(1000), &None, &None, &Some(fee_recipient.clone()), &Some(true));
+    client.single_payout(&recipient, &1001, &None);
+
+    assert_eq!(token_client.balance(&fee_recipient), 101);
+    assert_eq!(token_client.balance(&recipient), 900);
+    assert_eq!(token_client.balance(&fee_recipient) + token_client.balance(&recipient), 1001);
+}
+
+#[test]
+fn test_init_program_and_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, ProgramEscrowContract);
+    let client = ProgramEscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_id = sac.address();
+    let program_id = String::from_str(&env, "hack-2026");
+
+    let data = client.init_program(&program_id, &admin, &token_id, &admin, &None, &None);
+    assert_eq!(data.total_funds, 0);
+    assert_eq!(data.remaining_balance, 0);
+
+    let events = env.events().all();
+    assert!(events.len() >= 1);
+}
+
+#[test]
+fn test_lock_program_funds_multi_step_balance() {
+    let env = Env::default();
+    let (client, _admin, _token, _token_admin) = setup_program(&env, 0);
+
+    client.lock_program_funds(&10_000);
+    client.lock_program_funds(&5_000);
+    assert_eq!(client.get_remaining_balance(), 15_000);
+    assert_eq!(client.get_program_info().total_funds, 15_000);
+}
+
+#[test]
+fn test_edge_zero_initial_state() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 0);
+
+    assert_eq!(client.get_remaining_balance(), 0);
+    assert_eq!(client.get_program_info().payout_history.len(), 0);
+    assert_eq!(token_client.balance(&client.address), 0);
+}
+
+#[test]
+fn test_edge_max_safe_lock_and_payout() {
+    let env = Env::default();
+    let safe_max = i64::MAX as i128;
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, safe_max);
+
+    let recipient = Address::generate(&env);
+    client.single_payout(&recipient, &safe_max,
+    &None
+);
+
+    assert_eq!(client.get_remaining_balance(), 0);
+    assert_eq!(token_client.balance(&recipient), safe_max);
+    assert_eq!(token_client.balance(&client.address), 0);
+}
+
+#[test]
+fn test_single_payout_token_transfer_integration() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 100_000);
+
+    let recipient = Address::generate(&env);
+    let data = client.single_payout(&recipient, &30_000,
+    &None
+);
+
+    assert_eq!(data.remaining_balance, 70_000);
+    assert_eq!(token_client.balance(&recipient), 30_000);
+    assert_eq!(token_client.balance(&client.address), 70_000);
+}
+
+#[test]
+fn test_batch_payout_token_transfer_integration() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 150_000);
+
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+
+    let recipients = vec![&env, r1.clone(), r2.clone(), r3.clone()];
+    let amounts = vec![&env, 10_000, 20_000, 30_000];
+
+    let data = client.batch_payout(&recipients, &amounts,
+    &None
+);
+    assert_eq!(data.remaining_balance, 90_000);
+    assert_eq!(data.payout_history.len(), 3);
+
+    assert_eq!(token_client.balance(&r1), 10_000);
+    assert_eq!(token_client.balance(&r2), 20_000);
+    assert_eq!(token_client.balance(&r3), 30_000);
+}
+
+#[test]
+fn test_complete_lifecycle_integration() {
+    let env = Env::default();
+    let (client, _admin, token_client, token_admin) = setup_program(&env, 0);
+
+    token_admin.mint(&client.address, &300_000);
+    client.lock_program_funds(&300_000);
+
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+    let r3 = Address::generate(&env);
+
+    client.single_payout(&r1, &50_000,
+    &None
+);
+    let recipients = vec![&env, r2.clone(), r3.clone()];
+    let amounts = vec![&env, 70_000, 30_000];
+    client.batch_payout(&recipients, &amounts,
+    &None
+);
+
+    let info = client.get_program_info();
+    assert_eq!(info.total_funds, 300_000);
+    assert_eq!(info.remaining_balance, 150_000);
+    assert_eq!(info.payout_history.len(), 3);
+    assert_eq!(token_client.balance(&client.address), 150_000);
+}
+
+#[test]
+fn test_property_fuzz_balance_invariants() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 1_000_000);
+
+    let mut seed = 123_u64;
+    let mut expected_remaining = 1_000_000_i128;
+
+    for _ in 0..40 {
+        let amount = (next_seed(&mut seed) % 4_000 + 1) as i128;
+        if amount > expected_remaining {
+            continue;
+        }
+
+        if next_seed(&mut seed) % 2 == 0 {
+            let recipient = Address::generate(&env);
+            client.single_payout(&recipient, &amount,
+    &None
+);
+        } else {
+            let recipient1 = Address::generate(&env);
+            let recipient2 = Address::generate(&env);
+            let first = amount / 2;
+            let second = amount - first;
+            if first == 0 || second == 0 || first + second > expected_remaining {
+                continue;
+            }
+            let recipients = vec![&env, recipient1, recipient2];
+            let amounts = vec![&env, first, second];
+            client.batch_payout(&recipients, &amounts,
+    &None
+);
+        }
+
+        expected_remaining -= amount;
+        assert_eq!(client.get_remaining_balance(), expected_remaining);
+        assert_eq!(token_client.balance(&client.address), expected_remaining);
+
+        if expected_remaining == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn test_stress_high_load_many_payouts() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 1_000_000);
+
+    for _ in 0..10 {
+        let mut recipients = vec![&env];
+        let mut amounts = vec![&env];
+
+        for _ in 0..10 {
+            recipients.push_back(Address::generate(&env));
+            amounts.push_back(3_000);
+        }
+
+        client.batch_payout(&recipients, &amounts,
+    &None
+);
+    }
+
+    let info = client.get_program_info();
+    assert_eq!(info.payout_history.len(), 100);
+    assert_eq!(info.remaining_balance, 700_000);
+    assert_eq!(token_client.balance(&client.address), 700_000);
+}
+
+#[test]
+fn test_gas_proxy_batch_vs_single_event_efficiency() {
+    let env_single = Env::default();
+    let (single_client, _single_admin, _single_token, _single_token_admin) =
+        setup_program(&env_single, 200_000);
+
+    let single_before = env_single.events().all().len();
+    for _ in 0..10 {
+        let recipient = Address::generate(&env_single);
+        single_client.single_payout(&recipient, &1_000,
+    &None
+);
+    }
+    let single_events = env_single.events().all().len() - single_before;
+
+    let env_batch = Env::default();
+    let (batch_client, _batch_admin, _batch_token, _batch_token_admin) =
+        setup_program(&env_batch, 200_000);
+
+    let mut recipients = vec![&env_batch];
+    let mut amounts = vec![&env_batch];
+    for _ in 0..10 {
+        recipients.push_back(Address::generate(&env_batch));
+        amounts.push_back(1_000);
+    }
+
+    let batch_before = env_batch.events().all().len();
+    batch_client.batch_payout(&recipients, &amounts,
+    &None
+);
+    let batch_events = env_batch.events().all().len() - batch_before;
+
+    assert!(batch_events <= single_events);
+}
+
+#[test]
+fn test_events_emit_v2_version_tags_for_all_program_emitters() {
+    let env = Env::default();
+    let (client, _admin, _token_client, _token_admin) = setup_program(&env, 100_000);
+    let r1 = Address::generate(&env);
+    let r2 = Address::generate(&env);
+
+    client.single_payout(&r1, &10_000,
+    &None
+);
+    let recipients = vec![&env, r2];
+    let amounts = vec![&env, 5_000];
+    client.batch_payout(&recipients, &amounts,
+    &None
+);
+
+    let events = env.events().all();
+    let mut program_events_checked = 0_u32;
+    for (contract, _topics, data) in events.iter() {
+        if contract != client.address {
+            continue;
+        }
+        assert_event_data_has_v2_tag(&env, &data);
+        program_events_checked += 1;
+    }
+
+    // init_program, lock_program_funds, single_payout, batch_payout
+    assert!(program_events_checked >= 4);
+}
+
+#[test]
+fn test_release_schedule_exact_timestamp_boundary() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 100_000);
+    let recipient = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    let schedule = client.create_program_release_schedule(&recipient, &25_000, &(now + 100));
+
+    env.ledger().set_timestamp(now + 100);
+    let released = client.trigger_program_releases(&None);
+    assert_eq!(released, 1);
+
+    let schedules = client.get_release_schedules();
+    let updated = schedules.get(0).unwrap();
+    assert_eq!(updated.schedule_id, schedule.schedule_id);
+    assert!(updated.released);
+    assert_eq!(token_client.balance(&recipient), 25_000);
+}
+
+#[test]
+fn test_release_schedule_just_before_timestamp_rejected() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 100_000);
+    let recipient = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    client.create_program_release_schedule(&recipient, &20_000, &(now + 80));
+
+    env.ledger().set_timestamp(now + 79);
+    let released = client.trigger_program_releases(&None);
+    assert_eq!(released, 0);
+    assert_eq!(token_client.balance(&recipient), 0);
+
+    let schedules = client.get_release_schedules();
+    assert!(!schedules.get(0).unwrap().released);
+}
+
+#[test]
+fn test_release_schedule_significantly_after_timestamp_releases() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 100_000);
+    let recipient = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    client.create_program_release_schedule(&recipient, &30_000, &(now + 60));
+
+    env.ledger().set_timestamp(now + 10_000);
+    let released = client.trigger_program_releases(&None);
+    assert_eq!(released, 1);
+    assert_eq!(token_client.balance(&recipient), 30_000);
+}
+
+#[test]
+fn test_release_schedule_overlapping_schedules() {
+    let env = Env::default();
+    let (client, _admin, token_client, _token_admin) = setup_program(&env, 200_000);
+    let recipient1 = Address::generate(&env);
+    let recipient2 = Address::generate(&env);
+    let recipient3 = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    client.create_program_release_schedule(&recipient1, &10_000, &(now + 50));
+    client.create_program_release_schedule(&recipient2, &15_000, &(now + 50));
+    client.create_program_release_schedule(&recipient3, &20_000, &(now + 120));
+
+    env.ledger().set_timestamp(now + 50);
+    let released_at_overlap = client.trigger_program_releases(&None);
+    assert_eq!(released_at_overlap, 2);
+    assert_eq!(token_client.balance(&recipient1), 10_000);
+    assert_eq!(token_client.balance(&recipient2), 15_000);
+    assert_eq!(token_client.balance(&recipient3), 0);
+
+    env.ledger().set_timestamp(now + 120);
+    let released_later = client.trigger_program_releases(&None);
+    assert_eq!(released_later, 1);
+    assert_eq!(token_client.balance(&recipient3), 20_000);
+}
+
+#[test]
+fn test_access_control_violation_unauthorized_payout() {
+    let env = Env::default();
+    let (client, _admin, _token_client, _token_admin) = setup_program(&env, 100_000);
+    let unauthorized_user = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    // Mock auth for unauthorized user attempting a payout
+    env.mock_auths(&[MockAuth {
+        address: &unauthorized_user,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "single_payout",
+            args: (recipient.clone(), 10_000_i128, None::<String>).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    // This should fail because unauthorized_user is not the payout_key
+    let result = client.try_single_payout(&recipient, &10_000, &None);
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_threat_model_reentrancy_prevention() {
+    let env = Env::default();
+    let (client, _admin, _token_client, _token_admin) = setup_program(&env, 100_000);
+    let recipient = Address::generate(&env);
+
+    // Soroban handles reentrancy by not allowing cross-contract calls
+    // during a contract execution unless explicitly allowed.
+    // Here we test that a standard payout works.
+    client.single_payout(&recipient, &10_000, &None);
+    assert_eq!(client.get_remaining_balance(), 90_000);
+}
+
+#[test]
+fn test_threat_model_oracle_manipulation_unauthorized_rotation() {
+    let env = Env::default();
+    let (client, _admin, _token_client, _token_admin) = setup_program(&env, 100_000);
+    let attacker = Address::generate(&env);
+
+    // Attacker tries to propose themselves as admin without authorization
+    env.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "propose_admin",
+            args: (attacker.clone(),).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    let result = client.try_propose_admin(&attacker);
+    assert!(result.is_err());
+}
+
+#[test]
+#[should_panic(expected = "Invalid payout fee rate")]
+fn test_threat_model_fee_drain_prevention() {
+    let env = Env::default();
+    let (client, admin, _token_client, _token_admin) = setup_program(&env, 100_000);
+
+    // Admin tries to set payout fee to 20% (assuming MAX_FEE_RATE is 1000 = 10%)
+    // Mock auth for admin
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "update_fee_config",
+            args: (
+                None::<i128>,
+                Some(2000_i128), // 20%
+                None::<i128>,
+                None::<i128>,
+                None::<Address>,
+                None::<bool>,
+            ).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    client.update_fee_config(
+        &None,
+        &Some(2000), // This should panic
+        &None,
+        &None,
+        &None,
+        &None,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Full program lifecycle integration test with batch payouts across two
+// independent program-escrow instances.
+// ---------------------------------------------------------------------------

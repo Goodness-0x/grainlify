@@ -9370,7 +9370,6 @@ impl ProgramEscrowContract {
 
 
 #[cfg(test)]
-#[cfg(any())] // pre-existing breakage: duplicate fn names, misplaced #[test] attrs
 mod test;
 #[cfg(test)]
 #[cfg(any())] // pre-existing breakage: unclosed delimiter
